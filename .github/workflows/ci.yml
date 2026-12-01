@@ -49,9 +49,17 @@ jobs:
         run: dbt build
       - name: Documentação do dbt
         working-directory: dbt
+        run: dbt docs generate --static
+      - uses: quarto-dev/quarto-actions/setup@v2
+        with:
+          version: 1.6.42
+      - name: Relatório (resultados congelados em analysis/_freeze)
+        run: quarto render analysis
+      - name: Montar site
         run: |
-          dbt docs generate --static
-          mkdir -p ../site && cp target/static_index.html ../site/index.html
+          mkdir -p site/dbt
+          cp -r analysis/_site/. site/
+          cp dbt/target/static_index.html site/dbt/index.html
       - uses: actions/upload-pages-artifact@v3
         if: github.ref == 'refs/heads/main'
         with:

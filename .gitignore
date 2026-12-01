@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 .env
 dbt/.user.yml
+analysis/_site/
+analysis/.quarto/
+site/

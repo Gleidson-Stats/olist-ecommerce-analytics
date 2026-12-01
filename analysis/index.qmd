@@ -1,0 +1,597 @@
+---
+title: "Atrasos, satisfação e recompra em um marketplace brasileiro"
+subtitle: "Análise estatística de ~100 mil pedidos da Olist (2017–2018)"
+author: "Gleidson Soares"
+date: last-modified
+date-format: "DD/MM/YYYY"
+lang: pt-BR
+description: "Segmentação RFM, retenção por coorte, análise de sobrevivência da recompra e modelos logísticos para atraso de entrega e avaliações negativas."
+format:
+  html:
+    theme: [flatly, estilo.scss]
+    toc: true
+    toc-title: "Nesta página"
+    toc-location: left
+    code-fold: true
+    code-summary: "Mostrar código"
+    code-tools: true
+    fig-align: center
+    fig-dpi: 150
+    other-links:
+      - text: "Código no GitHub"
+        href: "https://github.com/Gleidson-Stats/olist-ecommerce-analytics"
+        icon: github
+      - text: "Documentação dos dados (dbt)"
+        href: "dbt/"
+        icon: diagram-3
+      - text: "G Soares Analytics"
+        href: "https://gleidson-stats.github.io"
+        icon: globe
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+suppressMessages({
+  library(DBI)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(patchwork)
+  library(survival)
+  library(broom)
+  library(knitr)
+})
+source("R/db.R")
+con <- conectar()
+
+# Formatação em português
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d, decimal.mark = ","), "%")
+num <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",", big.mark = ".")
+mil <- function(x) formatC(x, format = "d", big.mark = ".")
+brl <- function(x) paste0("R$ ", num(x, 0))
+# Meses em português sem depender do locale do sistema
+mes <- function(d) paste0(c("jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set",
+                            "out", "nov", "dez")[as.integer(format(d, "%m"))], "/", format(d, "%y"))
+
+# Cores (paleta validada para daltonismo) e tema dos gráficos
+azul <- "#257de0"; laranja <- "#f47230"; verde <- "#00b894"
+tinta <- "#191919"; tinta2 <- "#666666"; grade <- "#e7e7e7"
+tema <- theme_minimal(base_size = 11) +
+  theme(panel.grid.major = element_line(color = grade, linewidth = 0.3),
+        panel.grid.minor = element_blank(),
+        axis.text = element_text(color = tinta2),
+        axis.title = element_text(color = tinta2),
+        plot.title = element_text(color = tinta, face = "bold"),
+        legend.position = "top", legend.justification = "left",
+        legend.title = element_blank())
+theme_set(tema)
+
+regiao <- function(uf) dplyr::case_when(
+  uf %in% c("AC", "AM", "AP", "PA", "RO", "RR", "TO") ~ "Norte",
+  uf %in% c("AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE") ~ "Nordeste",
+  uf %in% c("DF", "GO", "MS", "MT") ~ "Centro-Oeste",
+  uf %in% c("PR", "RS", "SC") ~ "Sul",
+  TRUE ~ "Sudeste"
+)
+
+INICIO <- "2017-01-01"; FIM <- "2018-09-01"
+```
+
+```{r}
+#| label: dados
+#| include: false
+
+# Pedidos entregues no período (jan/2017 a ago/2018)
+pedidos <- consultar(con, sprintf("
+  select order_id, customer_unique_id, purchase_month, customer_state,
+         items_qty, distinct_sellers, gross_value, freight_value,
+         main_payment_type, delivery_days, estimated_days, delay_days,
+         is_late, review_score
+  from marts.fct_orders
+  where is_delivered and purchased_at >= '%s' and purchased_at < '%s'", INICIO, FIM)) |>
+  mutate(
+    regiao = factor(regiao(customer_state),
+                    levels = c("Sudeste", "Sul", "Centro-Oeste", "Nordeste", "Norte")),
+    faixa_atraso = factor(case_when(
+      !is_late ~ "No prazo",
+      delay_days <= 3 ~ "1 a 3 dias",
+      delay_days <= 7 ~ "4 a 7 dias",
+      delay_days <= 14 ~ "8 a 14 dias",
+      TRUE ~ "15 dias ou mais"),
+      levels = c("No prazo", "1 a 3 dias", "4 a 7 dias", "8 a 14 dias", "15 dias ou mais")),
+    negativa = review_score <= 2
+  )
+
+n.ped     <- nrow(pedidos)
+taxa.atr  <- mean(pedidos$is_late)
+com.nota  <- filter(pedidos, !is.na(review_score))
+nota.prazo  <- mean(com.nota$review_score[!com.nota$is_late])
+nota.atraso <- mean(com.nota$review_score[com.nota$is_late])
+neg.prazo   <- mean(com.nota$negativa[!com.nota$is_late])
+neg.atraso  <- mean(com.nota$negativa[com.nota$is_late])
+```
+
+```{r}
+#| label: recompra
+#| include: false
+
+# Primeira compra de cada cliente e a próxima compra em OUTRO dia
+# (pedidos no mesmo dia costumam ser um carrinho dividido, não recompra)
+km.dados <- consultar(con, sprintf("
+  with o as (
+    select customer_unique_id, purchased_at, is_late, is_delivered
+    from marts.fct_orders
+    where order_status not in ('canceled', 'unavailable')
+      and purchased_at >= '%1$s' and purchased_at < '%2$s'
+  ),
+  primeira as (
+    select distinct on (customer_unique_id)
+           customer_unique_id, purchased_at as primeira, is_late, is_delivered
+    from o order by customer_unique_id, purchased_at
+  ),
+  segunda as (
+    select o.customer_unique_id, min(o.purchased_at) as segunda
+    from o join primeira p using (customer_unique_id)
+    where o.purchased_at::date > p.primeira::date
+    group by 1
+  )
+  select p.*, s.segunda from primeira p left join segunda s using (customer_unique_id)",
+  INICIO, FIM)) |>
+  mutate(
+    evento = !is.na(segunda),
+    fim    = if_else(evento, segunda, as.POSIXct(FIM)),
+    dias   = as.numeric(difftime(fim, primeira, units = "days")),
+    experiencia = factor(if_else(is_late, "Primeira entrega atrasou", "Primeira entrega no prazo"),
+                         levels = c("Primeira entrega no prazo", "Primeira entrega atrasou"))
+  )
+
+km <- survfit(Surv(dias, evento) ~ 1, data = km.dados)
+recompra.em <- function(t, fit = km) 1 - summary(fit, times = t, extend = TRUE)$surv
+r90  <- recompra.em(90); r180 <- recompra.em(180); r365 <- recompra.em(365)
+```
+
+::: {.kpis}
+::: {.kpi}
+[`r mil(n.ped)`]{.v}
+[pedidos entregues analisados]{.l}
+:::
+::: {.kpi}
+[`r pct(1 - taxa.atr)`]{.v}
+[chegaram no prazo prometido]{.l}
+:::
+::: {.kpi}
+[`r num(nota.prazo)` → `r num(nota.atraso)`]{.v}
+[nota média: no prazo → com atraso]{.l}
+:::
+::: {.kpi}
+[`r pct(r365)`]{.v}
+[voltam a comprar em até 1 ano]{.l}
+:::
+:::
+
+::: {.callout-note appearance="simple"}
+## Resumo para quem decide
+
+1. **O atraso é o que mais derruba a satisfação.** Com atraso de 4 a 7 dias, a chance
+   de uma avaliação negativa (nota 1 ou 2) já passa de 60%; no prazo, fica abaixo de 10%.
+2. **O atraso tem época.** Ele dispara na Black Friday e no início de 2018, quando o
+   volume cresce e o prazo prometido não acompanha. Distância e região também pesam.
+3. **Quase ninguém volta a comprar**: só `r pct(r365)` dos clientes fazem uma segunda
+   compra em até um ano. Isso torna cada primeira experiência decisiva.
+4. **Recomendação:** ajustar o prazo prometido por época e distância, priorizar
+   rotas de longa distância na alta temporada e acionar uma campanha de reconquista
+   para os clientes de alto valor sem compra recente.
+:::
+
+## Contexto e dados
+
+A Olist conecta pequenas lojas aos grandes marketplaces brasileiros. Os dados públicos
+cobrem cerca de 100 mil pedidos entre 2016 e 2018, com itens, pagamentos, prazos de
+entrega e avaliações dos clientes.
+
+Esta análise usa as tabelas produzidas pelo pipeline deste repositório (ingestão em
+Python, PostgreSQL e modelos dbt com 58 testes de qualidade). O período vai de
+**janeiro de 2017 a agosto de 2018**, os meses com volume completo. Ao todo são
+`r mil(n.ped)` pedidos entregues e `r mil(nrow(km.dados))` clientes.
+
+## 1. Atraso na entrega e satisfação
+
+```{r}
+#| label: fig-faixas
+#| fig-cap: "Percentual de avaliações negativas (nota 1 ou 2) por faixa de atraso. As barras de erro são intervalos de 95% de confiança."
+#| fig-width: 8
+#| fig-height: 4
+faixas <- com.nota |>
+  group_by(faixa_atraso) |>
+  summarise(n = n(), neg = sum(negativa), p = neg / n, .groups = "drop") |>
+  mutate(ic = purrr::map2(neg, n, \(x, n) binom.test(x, n)$conf.int),
+         lo = sapply(ic, `[`, 1), hi = sapply(ic, `[`, 2))
+
+ggplot(faixas, aes(faixa_atraso, p)) +
+  geom_col(fill = azul, width = 0.6) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.15, color = tinta2) +
+  geom_text(aes(y = hi, label = pct(p, 0)), vjust = -0.6, color = tinta, size = 3.6) +
+  scale_y_continuous(labels = \(x) pct(x, 0), expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = "Avaliações negativas")
+```
+
+A relação é de **dose e resposta**: quanto maior o atraso, maior a insatisfação. No
+prazo, `r pct(neg.prazo)` das avaliações são negativas; com qualquer atraso, são
+`r pct(neg.atraso)`. A partir de uma semana de atraso, o efeito se estabiliza perto de
+80%: o cliente já desistiu.
+
+### O efeito se mantém quando controlamos outros fatores?
+
+Pedidos atrasados podem ser diferentes em outros aspectos, como região, número de
+vendedores ou forma de pagamento. Para isolar o efeito do atraso, ajustamos uma
+**regressão logística** da chance de avaliação negativa:
+
+```{r}
+#| label: tbl-modelo-nota
+#| tbl-cap: "Regressão logística da chance de avaliação negativa. Razão de chances (RC) com IC de 95%. Referências: entrega no prazo, Sudeste, um vendedor, um item, cartão de crédito."
+mod.nota <- glm(
+  negativa ~ faixa_atraso + regiao + I(distinct_sellers > 1) + I(items_qty > 1) +
+    I(main_payment_type == "boleto"),
+  data = com.nota, family = binomial)
+
+rotulos <- c(
+  "faixa_atraso1 a 3 dias" = "Atraso de 1 a 3 dias",
+  "faixa_atraso4 a 7 dias" = "Atraso de 4 a 7 dias",
+  "faixa_atraso8 a 14 dias" = "Atraso de 8 a 14 dias",
+  "faixa_atraso15 dias ou mais" = "Atraso de 15 dias ou mais",
+  "regiaoSul" = "Região Sul", "regiaoCentro-Oeste" = "Região Centro-Oeste",
+  "regiaoNordeste" = "Região Nordeste", "regiaoNorte" = "Região Norte",
+  "I(distinct_sellers > 1)TRUE" = "Mais de um vendedor no pedido",
+  "I(items_qty > 1)TRUE" = "Mais de um item no pedido",
+  "I(main_payment_type == \"boleto\")TRUE" = "Pagamento por boleto")
+
+tabela_rc <- function(modelo) {
+  ic <- exp(confint.default(modelo))
+  tidy(modelo) |>
+    filter(term != "(Intercept)") |>
+    transmute(Fator = rotulos[term],
+              RC = num(exp(estimate)),
+              `IC 95%` = paste0(num(ic[term, 1]), " a ", num(ic[term, 2])),
+              `Valor-p` = ifelse(p.value < 0.001, "< 0,001", num(p.value, 3)))
+}
+kable(tabela_rc(mod.nota), align = "lrrr")
+```
+
+```{r}
+#| include: false
+rc <- exp(coef(mod.nota))
+# Quantas avaliações negativas seriam evitadas se os pedidos atrasados chegassem no prazo
+atrasados <- filter(com.nota, is_late)
+p.obs <- predict(mod.nota, atrasados, type = "response")
+p.cf  <- predict(mod.nota, mutate(atrasados, faixa_atraso = factor("No prazo", levels(com.nota$faixa_atraso))),
+                 type = "response")
+evitaveis <- sum(p.obs - p.cf)
+neg.total <- sum(com.nota$negativa)
+```
+
+Mesmo controlando região, número de vendedores e itens e forma de pagamento, um atraso
+de 4 a 7 dias multiplica a chance de avaliação negativa por
+**`r num(rc["faixa_atraso4 a 7 dias"], 1)`**, e um atraso de 8 a 14 dias, por
+**`r num(rc["faixa_atraso8 a 14 dias"], 1)`**. Pedidos com mais de um item
+(RC de `r num(rc["I(items_qty > 1)TRUE"], 1)`) ou mais de um vendedor
+(RC de `r num(rc["I(distinct_sellers > 1)TRUE"], 1)`) também geram mais reclamações,
+provavelmente porque chegam em entregas separadas ou incompletas.
+
+**Quanto isso custa:** pelo modelo, cerca de **`r mil(round(evitaveis))` avaliações
+negativas** (`r pct(evitaveis / neg.total)` de todas as negativas do período) teriam sido
+evitadas se os pedidos atrasados tivessem chegado no prazo.
+
+## 2. O que leva ao atraso
+
+```{r}
+#| label: fig-mes
+#| fig-cap: "Percentual de pedidos entregues com atraso por mês da compra."
+#| fig-width: 8
+#| fig-height: 3.6
+por.mes <- pedidos |> group_by(purchase_month) |>
+  summarise(n = n(), atraso = mean(is_late), .groups = "drop")
+destaques <- por.mes |> slice_max(atraso, n = 3)
+
+ggplot(por.mes, aes(purchase_month, atraso)) +
+  geom_line(color = azul, linewidth = 0.8) +
+  geom_point(color = azul, size = 2.2) +
+  geom_text(data = destaques, aes(label = paste0(mes(purchase_month), ": ", pct(atraso, 0))),
+            vjust = -1, color = tinta, size = 3.4) +
+  scale_y_continuous(labels = \(x) pct(x, 0), limits = c(0, NA), expand = expansion(mult = c(0, 0.18))) +
+  scale_x_date(labels = mes, date_breaks = "2 months") +
+  labs(x = NULL, y = "Pedidos com atraso")
+```
+
+```{r}
+#| include: false
+vol <- function(m) por.mes$n[por.mes$purchase_month == as.Date(m)]
+cresc <- c(vol("2018-02-01") / vol("2017-02-01"), vol("2018-03-01") / vol("2017-03-01"))
+```
+
+O atraso não é constante: ele **dispara em novembro de 2017 (Black Friday)** e entre
+**fevereiro e março de 2018**, quando o volume de pedidos entregues era de
+`r num(min(cresc), 1)` a `r num(max(cresc), 1)` vezes o dos mesmos meses de 2017. Fora
+desses picos, fica em torno de 3% a 6%.
+
+```{r}
+#| label: dados-atraso
+#| include: false
+# Distância entre vendedor e cliente (fórmula de Haversine) e peso total do pedido
+atr <- consultar(con, sprintf("
+  with o as (
+    select f.order_id, f.is_late, f.purchase_month, f.customer_state, f.estimated_days,
+           f.distinct_sellers, so.customer_id
+    from marts.fct_orders f
+    join staging.stg_olist__orders so using (order_id)
+    where f.is_delivered and f.purchased_at >= '%s' and f.purchased_at < '%s'
+  ),
+  cli as (
+    select c.customer_id, g.latitude as lat, g.longitude as lng
+    from staging.stg_olist__customers c
+    join staging.stg_olist__geolocation g using (zip_code_prefix)
+  ),
+  vend as (
+    select i.order_id, g.latitude as lat, g.longitude as lng
+    from staging.stg_olist__order_items i
+    join staging.stg_olist__sellers s using (seller_id)
+    join staging.stg_olist__geolocation g on g.zip_code_prefix = s.zip_code_prefix
+    where i.order_item_id = 1
+  ),
+  peso as (
+    select i.order_id, sum(p.weight_g) as peso_g
+    from staging.stg_olist__order_items i
+    join staging.stg_olist__products p using (product_id)
+    group by 1
+  )
+  select o.*, peso.peso_g,
+         2 * 6371 * asin(sqrt(
+           power(sin(radians(v.lat - c.lat) / 2), 2) +
+           cos(radians(c.lat)) * cos(radians(v.lat)) * power(sin(radians(v.lng - c.lng) / 2), 2)
+         )) as dist_km
+  from o
+  join cli c using (customer_id)
+  join vend v using (order_id)
+  left join peso using (order_id)", INICIO, FIM)) |>
+  filter(dist_km < 4500, !is.na(peso_g)) |>   # remove coordenadas fora do Brasil
+  mutate(
+    regiao = factor(regiao(customer_state),
+                    levels = c("Sudeste", "Sul", "Centro-Oeste", "Nordeste", "Norte")),
+    periodo = factor(case_when(
+      purchase_month == as.Date("2017-11-01") ~ "Black Friday (nov/17)",
+      purchase_month %in% as.Date(c("2018-02-01", "2018-03-01")) ~ "Fev–mar/18",
+      TRUE ~ "Demais meses"), levels = c("Demais meses", "Black Friday (nov/17)", "Fev–mar/18")),
+    faixa_dist = cut(dist_km, c(-Inf, 100, 500, 1000, 2000, Inf),
+                     labels = c("Até 100 km", "100–500 km", "500–1.000 km", "1.000–2.000 km", "Mais de 2.000 km"))
+  )
+```
+
+```{r}
+#| label: fig-distancia
+#| fig-cap: "Percentual de pedidos com atraso por distância entre vendedor e cliente."
+#| fig-width: 8
+#| fig-height: 3.6
+por.dist <- atr |> group_by(faixa_dist) |> summarise(n = n(), atraso = mean(is_late), .groups = "drop")
+ggplot(por.dist, aes(faixa_dist, atraso)) +
+  geom_col(fill = azul, width = 0.6) +
+  geom_text(aes(label = pct(atraso)), vjust = -0.6, color = tinta, size = 3.6) +
+  scale_y_continuous(labels = \(x) pct(x, 0), expand = expansion(mult = c(0, 0.15))) +
+  labs(x = NULL, y = "Pedidos com atraso")
+```
+
+Para separar o efeito de cada fator, ajustamos outra **regressão logística**, agora da
+chance de atraso:
+
+```{r}
+#| label: tbl-modelo-atraso
+#| tbl-cap: "Regressão logística da chance de atraso. Razão de chances (RC) com IC de 95%. Referências: demais meses, Sudeste."
+mod.atr <- glm(
+  is_late ~ periodo + log2(dist_km + 1) + regiao + I(estimated_days / 7) +
+    log2(peso_g / 1000 + 1),
+  data = atr, family = binomial)
+
+rotulos <- c(rotulos,
+  "periodoBlack Friday (nov/17)" = "Compra na Black Friday (nov/17)",
+  "periodoFev–mar/18" = "Compra em fev–mar/18",
+  "log2(dist_km + 1)" = "Distância (a cada vez que dobra)",
+  "I(estimated_days/7)" = "Prazo prometido (a cada 7 dias a mais)",
+  "log2(peso_g/1000 + 1)" = "Peso (a cada vez que dobra)")
+kable(tabela_rc(mod.atr), align = "lrrr")
+
+auc.atr <- as.numeric(pROC::auc(pROC::roc(atr$is_late, fitted(mod.atr), quiet = TRUE)))
+rc.atr <- exp(coef(mod.atr))
+```
+
+Os resultados mostram que:
+
+- **Época é o maior fator:** comprar em fev–mar/2018 multiplica a chance de atraso por
+  **`r num(rc.atr["periodoFev–mar/18"], 1)`**, e na Black Friday, por
+  **`r num(rc.atr["periodoBlack Friday (nov/17)"], 1)`**, mesmo descontando a distância.
+- **Distância pesa:** cada vez que a distância dobra, a chance de atraso é multiplicada
+  por `r num(rc.atr["log2(dist_km + 1)"])`.
+- **Região importa além da distância:** clientes do Nordeste e do Norte têm chance de
+  atraso `r num(rc.atr["regiaoNordeste"], 1)` e `r num(rc.atr["regiaoNorte"], 1)` vezes
+  maior que os do Sudeste, mesmo à mesma distância. Isso aponta para gargalos na malha
+  logística dessas regiões.
+- **Prazo prometido mais longo protege:** cada semana a mais no prazo informado ao cliente
+  multiplica a chance de atraso por `r num(rc.atr["I(estimated_days/7)"])`. Ou seja, o
+  atraso é em boa parte uma **promessa mal calibrada**, não só uma entrega lenta.
+- O modelo tem AUC de `r num(auc.atr)`: separa razoavelmente os pedidos de maior risco,
+  o que permite **sinalizar com antecedência** os pedidos que provavelmente vão atrasar.
+
+## 3. Quem são os clientes: segmentação RFM
+
+A segmentação RFM classifica cada cliente pela **recência** (há quanto tempo comprou),
+**frequência** (quantas vezes comprou) e **valor** (quanto gastou). Recência e valor são
+divididos em quintis; a frequência usa faixas (1, 2, 3 ou mais compras), porque quase
+todos compraram uma única vez.
+
+```{r}
+#| label: dados-rfm
+#| include: false
+rfm <- consultar(con, "
+  select segment, count(*) as clientes, sum(monetary) as receita,
+         avg(monetary) as ticket, avg(recency_days) as recencia
+  from marts.mart_customer_rfm group by 1") |>
+  mutate(p.clientes = clientes / sum(clientes), p.receita = receita / sum(receita)) |>
+  arrange(desc(receita))
+risco.alto <- filter(rfm, segment == "Em risco de alto valor")
+```
+
+```{r}
+#| label: fig-rfm
+#| fig-cap: "Participação de cada segmento no total de clientes e na receita."
+#| fig-width: 8
+#| fig-height: 4.2
+rfm.long <- rfm |>
+  select(segment, `Clientes` = p.clientes, `Receita` = p.receita) |>
+  pivot_longer(-segment) |>
+  mutate(segment = factor(segment, levels = rev(rfm$segment)))
+
+ggplot(rfm.long, aes(value, segment, fill = name)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = pct(value, 0)), position = position_dodge(width = 0.75),
+            hjust = -0.2, color = tinta, size = 3.2) +
+  scale_fill_manual(values = c(Clientes = azul, Receita = laranja)) +
+  scale_x_continuous(labels = \(x) pct(x, 0), expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = NULL)
+```
+
+```{r}
+#| label: tbl-rfm
+#| tbl-cap: "Resumo dos segmentos e ação sugerida."
+acoes <- c(
+  "Campeões" = "Programa de fidelidade e acesso antecipado",
+  "Recorrentes" = "Ofertas personalizadas para aumentar a frequência",
+  "Novos de alto valor" = "Boas-vindas e recomendação da 2ª compra",
+  "Novos" = "Cupom de 2ª compra com prazo curto",
+  "Em risco de alto valor" = "Campanha de reconquista prioritária",
+  "Em risco" = "Reativação por e-mail de baixo custo",
+  "Inativos" = "Não investir; incluir só em campanhas amplas")
+rfm |>
+  transmute(Segmento = segment, Clientes = mil(clientes), `% clientes` = pct(p.clientes),
+            `% receita` = pct(p.receita), `Ticket médio` = brl(ticket),
+            `Ação sugerida` = acoes[segment]) |>
+  kable(align = "lrrrrl")
+```
+
+O destaque é o segmento **"Em risco de alto valor"**: `r mil(risco.alto$clientes)`
+clientes (`r pct(risco.alto$p.clientes)` da base) com ticket médio de
+`r brl(risco.alto$ticket)` que, em média, não compram há cerca de
+`r round(risco.alto$recencia / 30)` meses. Recuperar 5% deles representaria cerca de
+**`r brl(0.05 * risco.alto$clientes * risco.alto$ticket)`** em vendas, considerando uma
+compra no mesmo ticket.
+
+## 4. Recompra e retenção
+
+```{r}
+#| label: fig-coortes
+#| fig-cap: "Percentual de clientes de cada coorte (mês da primeira compra) que voltaram a comprar em cada mês seguinte."
+#| fig-width: 9
+#| fig-height: 5.5
+coortes <- consultar(con, "
+  select cohort_month, months_since_first, retention_rate
+  from marts.mart_cohort_retention
+  where months_since_first between 1 and 12")
+
+ggplot(coortes, aes(months_since_first, cohort_month, fill = retention_rate)) +
+  geom_tile(color = "white", linewidth = 0.6) +
+  geom_text(aes(label = num(100 * retention_rate, 1)), size = 2.6,
+            color = ifelse(coortes$retention_rate > 0.004, "white", tinta)) +
+  scale_fill_gradient(low = "#cce3fd", high = "#0e3d7e", labels = \(x) pct(x, 1)) +
+  scale_x_continuous(breaks = 1:12) +
+  scale_y_date(labels = mes, date_breaks = "1 month", expand = c(0, 0)) +
+  labs(x = "Meses desde a primeira compra", y = "Coorte",
+       caption = "Valores em % dos clientes da coorte.") +
+  theme(legend.position = "right", panel.grid = element_blank())
+```
+
+Em todas as coortes, a recompra mensal fica **abaixo de 1%**. Para medir o tempo até a
+segunda compra levando em conta que os clientes mais recentes tiveram menos tempo para
+voltar, usamos a **análise de sobrevivência** (estimador de Kaplan-Meier):
+
+```{r}
+#| label: fig-km
+#| fig-cap: "Percentual acumulado de clientes que fizeram a segunda compra no primeiro ano, conforme a experiência na primeira entrega (Kaplan-Meier)."
+#| fig-width: 8
+#| fig-height: 4
+km.entregues <- filter(km.dados, is_delivered)
+km.exp <- survfit(Surv(dias, evento) ~ experiencia, data = km.entregues)
+teste <- survdiff(Surv(dias, evento) ~ experiencia, data = km.entregues)
+p.logrank <- 1 - pchisq(teste$chisq, df = 1)
+
+curvas <- tidy(km.exp) |>
+  mutate(grupo = factor(sub("experiencia=", "", strata), levels = levels(km.entregues$experiencia)),
+         recompra = 1 - estimate) |>
+  filter(time <= 365)
+
+ggplot(curvas, aes(time, recompra, color = grupo)) +
+  geom_step(linewidth = 0.8) +
+  scale_color_manual(values = c("Primeira entrega no prazo" = azul, "Primeira entrega atrasou" = laranja)) +
+  scale_y_continuous(labels = \(x) pct(x, 0), limits = c(0, NA)) +
+  scale_x_continuous(breaks = seq(0, 360, 60)) +
+  labs(x = "Dias desde a primeira compra", y = "Fizeram a 2ª compra")
+
+r365.exp <- sapply(levels(km.entregues$experiencia), \(g)
+  recompra.em(365, survfit(Surv(dias, evento) ~ 1, data = filter(km.entregues, experiencia == g))))
+```
+
+- Apenas **`r pct(r90)`** dos clientes compram de novo em até 90 dias, **`r pct(r180)`**
+  em até 180 dias e **`r pct(r365)`** em até um ano.
+- Quem teve a primeira entrega no prazo volta a comprar em `r pct(r365.exp[1])` dos
+  casos em um ano; quem teve atraso, em `r pct(r365.exp[2])`
+  (teste log-rank, p `r ifelse(p.logrank < 0.001, "< 0,001", paste("=", num(p.logrank, 3)))`).
+  `r if (r365.exp[2] < r365.exp[1]) "A primeira experiência ruim reduz a recompra." else "Neste caso, a diferença na recompra é pequena: o efeito do atraso aparece sobretudo na avaliação."`
+
+## Recomendações
+
+| Problema | Ação | Como medir |
+|---|---|---|
+| Atraso dispara na alta temporada | Ampliar o prazo prometido em períodos de pico e reforçar a capacidade logística com antecedência | Taxa de atraso por mês |
+| Distância aumenta o risco de atraso | Prazo prometido calibrado por rota e prioridade para pedidos de longa distância | Atraso por faixa de distância |
+| Pedidos de risco não são sinalizados | Usar o modelo de atraso para alertar o atendimento antes de o cliente reclamar | Avaliações negativas em pedidos sinalizados |
+| Recompra muito baixa | Cupom de 2ª compra e campanha para "Em risco de alto valor" | Recompra em 90 dias por coorte |
+
+## Metodologia e limitações
+
+- **Dados observacionais:** os modelos medem associações, não efeitos causais
+  comprovados. O efeito do atraso sobre a nota é muito consistente (dose e resposta, e
+  se mantém com controles), mas um teste controlado seria a confirmação definitiva.
+- **Atraso** = entrega depois da data estimada informada ao cliente.
+  **Avaliação negativa** = nota 1 ou 2. Quando um pedido tem mais de uma avaliação, vale
+  a mais recente.
+- **Recompra** = pedido em um dia posterior ao da primeira compra; clientes sem segunda
+  compra são tratados como observações censuradas em 01/09/2018.
+- **Distância** = distância em linha reta (Haversine) entre os CEPs do vendedor do
+  primeiro item e do cliente; `r mil(nrow(pedidos) - nrow(atr))` pedidos sem coordenadas
+  válidas ficaram fora do modelo de atraso.
+- **Intervalos de confiança** de 95%: exatos (binomiais) nas proporções e de Wald nas
+  razões de chances.
+
+## Reprodutibilidade
+
+O relatório lê as tabelas criadas pelo dbt no PostgreSQL. Para gerá-lo:
+
+```bash
+make all                       # sobe o banco, carrega os dados e roda o dbt
+quarto render analysis         # gera este relatório
+```
+
+Pacotes de R: `DBI`, `RPostgreSQL`, `dplyr`, `tidyr`, `ggplot2`, `patchwork`, `survival`,
+`broom`, `pROC`, `purrr` e `knitr`.
+
+```{r}
+#| include: false
+dbDisconnect(con)
+```
+
+---
+
+::: {.callout-note appearance="minimal"}
+**Quer uma análise como esta com os dados da sua empresa?**
+[Fale com a G Soares Analytics](https://gleidson-stats.github.io/contato.html).
+:::

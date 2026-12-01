@@ -1,0 +1,8 @@
+project:
+  type: default
+  output-dir: _site
+
+execute:
+  # Os resultados ficam congelados em _freeze/ e são versionados: o CI publica o
+  # relatório sem precisar do banco completo nem do R.
+  freeze: auto

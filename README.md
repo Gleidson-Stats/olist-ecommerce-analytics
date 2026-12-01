@@ -1,13 +1,15 @@
 # Pipeline de dados e analytics de e-commerce (Olist)
 
 [![CI](https://github.com/Gleidson-Stats/olist-ecommerce-analytics/actions/workflows/ci.yml/badge.svg)](https://github.com/Gleidson-Stats/olist-ecommerce-analytics/actions/workflows/ci.yml)
-[![Documentação dbt](https://img.shields.io/badge/docs-dbt-FF694B?logo=dbt&logoColor=white)](https://gleidson-stats.github.io/olist-ecommerce-analytics/)
+[![Relatório](https://img.shields.io/badge/relat%C3%B3rio-online-1F4E79)](https://gleidson-stats.github.io/olist-ecommerce-analytics/)
+[![Documentação dbt](https://img.shields.io/badge/docs-dbt-FF694B?logo=dbt&logoColor=white)](https://gleidson-stats.github.io/olist-ecommerce-analytics/dbt/)
+![R](https://img.shields.io/badge/R-276DC3?logo=r&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
 
-Pipeline ELT completo sobre ~100 mil pedidos reais do maior marketplace brasileiro de
-lojas pequenas: **ingestão em Python → PostgreSQL → modelagem e testes com dbt**, com
-integração contínua e documentação publicada.
+Projeto de ponta a ponta sobre ~100 mil pedidos reais do maior marketplace brasileiro de
+lojas pequenas: **ingestão em Python → PostgreSQL → modelagem e testes com dbt →
+análise estatística em R e Quarto**, com integração contínua e publicação automática.
 
 > **Por que isso importa para uma pequena empresa:** a maioria dos negócios tem os
 > dados espalhados em planilhas, ERP e plataforma de vendas. Este projeto mostra como
@@ -15,7 +17,8 @@ integração contínua e documentação publicada.
 > perguntas como *"quais clientes estou perdendo?"* e *"o atraso na entrega está
 > derrubando minhas avaliações?"*.
 
-📚 **[Documentação dos modelos e linhagem dos dados](https://gleidson-stats.github.io/olist-ecommerce-analytics/)**
+📊 **[Relatório da análise](https://gleidson-stats.github.io/olist-ecommerce-analytics/)** ·
+📚 **[Documentação dos modelos e linhagem dos dados](https://gleidson-stats.github.io/olist-ecommerce-analytics/dbt/)**
 
 ## Arquitetura
 
@@ -28,6 +31,7 @@ flowchart LR
     E --> F[RFM]
     E --> G[Retenção por coorte]
     E --> H[Desempenho de entrega]
+    F & G & H --> I[Relatório em R + Quarto]
 ```
 
 | Camada | Modelos | O que faz |
@@ -42,19 +46,32 @@ chaves, integridade referencial, valores aceitos, faixas válidas (notas de 1 a 
 não negativos, taxas entre 0 e 1) e regras de negócio (entrega depois da compra,
 pagamento coerente com o valor do pedido).
 
-## Primeiros resultados
+## Principais resultados
 
-| Indicador | Valor |
+| Achado | Número |
 |---|---|
-| Pedidos entregues no prazo | **93,2%** |
-| Nota média quando o pedido **chega no prazo** | **4,28** |
-| Nota média quando o pedido **atrasa** | **2,26** |
-| Clientes que compraram mais de uma vez | **3,1%** |
-| Clientes "em risco de alto valor" (sem compra recente, ticket médio de R$ 294) | **~13,8 mil** |
+| Avaliações negativas (nota 1 ou 2) quando o pedido chega **no prazo** | **9,5%** |
+| Avaliações negativas com **4 a 7 dias** de atraso | **62%** |
+| Aumento da chance de avaliação negativa com 8 a 14 dias de atraso (regressão logística, com controles) | **40 vezes** |
+| Avaliações negativas que seriam evitadas sem atrasos | **~3.500 (28% do total)** |
+| Chance de atraso em fev–mar/2018 em relação aos demais meses | **4,3 vezes** |
+| Clientes que voltam a comprar em até 1 ano (Kaplan-Meier) | **3,0%** |
+| Recompra em 1 ano quando a primeira entrega atrasou | **2,4%** (log-rank, p = 0,005) |
+| Clientes "em risco de alto valor" | **13,8 mil**, ticket médio de R$ 294 |
 
-O atraso na entrega derruba a avaliação pela metade, e quase nenhum cliente volta a
-comprar. A análise estatística completa (segmentação RFM, curvas de retenção e modelo
-dos fatores que levam ao atraso) está em desenvolvimento.
+**Conclusão:** o atraso é o principal motor da insatisfação, e ele é em boa parte uma
+**promessa de prazo mal calibrada** na alta temporada e nas rotas longas. Com recompra
+tão baixa, cada primeira entrega é decisiva. O relatório traz as recomendações e a
+metodologia completa.
+
+### Métodos estatísticos
+
+- Proporções com intervalos de confiança exatos (binomiais)
+- Regressão logística para avaliação negativa e para atraso, com razões de chances e IC de 95%
+- Estimativa contrafactual de avaliações negativas evitáveis
+- Segmentação RFM por quintis
+- Retenção por coorte e análise de sobrevivência (Kaplan-Meier e teste log-rank)
+- Distância vendedor–cliente pela fórmula de Haversine
 
 ## Qualidade dos dados: o que foi encontrado e tratado
 
@@ -95,6 +112,9 @@ make up ingest build SOURCE=data/sample
 ```
 
 Para navegar pela documentação e pelo grafo de linhagem localmente: `make docs`.
+Para gerar o relatório (requer R e os pacotes listados nele): `quarto render analysis`.
+Os resultados ficam congelados em `analysis/_freeze/`, e o CI publica o relatório sem
+precisar dos dados completos.
 
 ## Estrutura
 
@@ -108,7 +128,8 @@ dbt/
   models/marts/       # fatos, dimensões e marts analíticos
   tests/              # testes de regra de negócio e teste genérico accepted_range
 data/sample/          # amostra de 3% para o CI
-.github/workflows/    # CI: ingestão + dbt build + publicação da documentação
+analysis/             # relatório estatístico em R + Quarto
+.github/workflows/    # CI: ingestão + dbt build + publicação do relatório e da documentação
 ```
 
 ## Dados
