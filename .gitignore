@@ -1,0 +1,9 @@
+data/olist/
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+logs/
+__pycache__/
+.venv/
+.env
+dbt/.user.yml

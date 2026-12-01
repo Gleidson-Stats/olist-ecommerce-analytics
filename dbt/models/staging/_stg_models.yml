@@ -1,0 +1,98 @@
+version: 2
+
+models:
+  - name: stg_olist__orders
+    description: Pedidos com datas tipadas.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships: {arguments: {to: ref('stg_olist__customers'), field: customer_id}}
+      - name: order_status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [delivered, shipped, canceled, unavailable, invoiced, processing, created, approved]
+      - name: purchased_at
+        data_tests: [not_null]
+
+  - name: stg_olist__customers
+    description: Clientes por pedido; `customer_unique_id` identifica a pessoa.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        data_tests: [not_null]
+
+  - name: stg_olist__order_items
+    description: Itens de pedido com preço e frete.
+    data_tests:
+      - unique:
+          arguments: {column_name: "order_id || '-' || order_item_id"}
+    columns:
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships: {arguments: {to: ref('stg_olist__orders'), field: order_id}}
+      - name: product_id
+        data_tests:
+          - relationships: {arguments: {to: ref('stg_olist__products'), field: product_id}}
+      - name: seller_id
+        data_tests:
+          - relationships: {arguments: {to: ref('stg_olist__sellers'), field: seller_id}}
+      - name: price
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0}}
+      - name: freight_value
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0}}
+
+  - name: stg_olist__order_payments
+    description: Pagamentos por pedido; um pedido pode combinar formas de pagamento.
+    data_tests:
+      - unique:
+          arguments: {column_name: "order_id || '-' || payment_sequential"}
+    columns:
+      - name: payment_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [credit_card, boleto, voucher, debit_card, not_defined]
+      - name: installments
+        data_tests:
+          - accepted_range: {arguments: {min_value: 1, max_value: 24}}
+      - name: payment_value
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0}}
+
+  - name: stg_olist__order_reviews
+    description: Avaliações; a chave é o par (review_id, order_id).
+    data_tests:
+      - unique:
+          arguments: {column_name: "review_id || '-' || order_id"}
+    columns:
+      - name: review_score
+        data_tests:
+          - not_null
+          - accepted_range: {arguments: {min_value: 1, max_value: 5}}
+
+  - name: stg_olist__products
+    description: Produtos com categoria traduzida para o inglês.
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+      - name: category_name_en
+        data_tests: [not_null]
+
+  - name: stg_olist__sellers
+    columns:
+      - name: seller_id
+        data_tests: [unique, not_null]
+
+  - name: stg_olist__geolocation
+    description: Uma linha por prefixo de CEP, com a mediana das coordenadas.
+    columns:
+      - name: zip_code_prefix
+        data_tests: [unique, not_null]

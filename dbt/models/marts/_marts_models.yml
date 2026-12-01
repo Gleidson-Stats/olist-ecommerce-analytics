@@ -1,0 +1,89 @@
+version: 2
+
+models:
+  - name: fct_orders
+    description: >
+      Fato no grão de pedido: valores (itens, frete e pagamento), prazos de entrega
+      e nota de avaliação. Base de todas as análises.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        description: Identificador da pessoa compradora.
+        data_tests:
+          - not_null
+          - relationships: {arguments: {to: ref('dim_customers'), field: customer_unique_id}}
+      - name: is_delivered
+        description: Status "delivered" e data de entrega preenchida.
+      - name: gross_value
+        description: Soma do preço dos itens e do frete, em R$.
+      - name: delivery_days
+        description: Dias entre a compra e a entrega ao cliente.
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0}}
+      - name: is_late
+        description: Entregue depois da data estimada informada ao cliente.
+      - name: review_score
+        description: Nota de 1 a 5 da avaliação mais recente do pedido.
+
+  - name: fct_order_items
+    description: Fato no grão de item, com categoria e vendedor.
+    data_tests:
+      - unique:
+          arguments: {column_name: "order_id || '-' || order_item_id"}
+
+  - name: dim_customers
+    description: Uma linha por pessoa compradora, com histórico de compras.
+    columns:
+      - name: customer_unique_id
+        data_tests: [unique, not_null]
+      - name: orders_qty
+        data_tests:
+          - accepted_range: {arguments: {min_value: 1}}
+
+  - name: dim_products
+    description: Produtos com categoria em inglês, volume e vendas.
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+
+  - name: dim_sellers
+    description: Vendedores com localização e vendas.
+    columns:
+      - name: seller_id
+        data_tests: [unique, not_null]
+
+  - name: mart_customer_rfm
+    description: >
+      Segmentação RFM dos clientes com pedidos entregues no período de análise.
+      Recência e valor em quintis (5 = melhor); frequência em faixas (1, 2, 3+).
+    columns:
+      - name: customer_unique_id
+        data_tests: [unique, not_null]
+      - name: segment
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Campeões', 'Recorrentes', 'Novos de alto valor', 'Novos',
+                         'Em risco de alto valor', 'Em risco', 'Inativos']
+
+  - name: mart_cohort_retention
+    description: Retenção mensal de clientes por coorte de primeira compra.
+    data_tests:
+      - unique:
+          arguments: {column_name: "cohort_month || '-' || months_since_first"}
+    columns:
+      - name: retention_rate
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0, max_value: 1}}
+
+  - name: mart_delivery_performance
+    description: Pontualidade, prazos e satisfação por UF do cliente e mês.
+    data_tests:
+      - unique:
+          arguments: {column_name: "customer_state || '-' || purchase_month"}
+    columns:
+      - name: on_time_rate
+        data_tests:
+          - accepted_range: {arguments: {min_value: 0, max_value: 1}}

@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: int_order_items__by_order
+    description: Itens agregados por pedido.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+  - name: int_order_payments__by_order
+    description: Pagamentos agregados por pedido, com a forma de pagamento principal.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+  - name: int_order_reviews__latest
+    description: A avaliação mais recente de cada pedido.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]

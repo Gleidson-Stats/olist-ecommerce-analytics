@@ -1,0 +1,30 @@
+version: 2
+
+sources:
+  - name: olist
+    description: >
+      Brazilian E-Commerce Public Dataset by Olist (Kaggle, licença CC BY-NC-SA 4.0),
+      carregado como texto pelo script `ingestion/load_raw.py`.
+    schema: raw
+    loaded_at_field: _loaded_at
+    tables:
+      - name: orders
+        description: Um registro por pedido.
+      - name: customers
+        description: >
+          Um registro por pedido-cliente. O mesmo comprador recebe um `customer_id`
+          diferente a cada pedido; o identificador da pessoa é `customer_unique_id`.
+      - name: order_items
+        description: Um registro por item de pedido.
+      - name: order_payments
+        description: Um registro por forma de pagamento usada no pedido.
+      - name: order_reviews
+        description: Avaliações de satisfação enviadas após a entrega.
+      - name: products
+        description: Catálogo de produtos.
+      - name: sellers
+        description: Vendedores parceiros do marketplace.
+      - name: geolocation
+        description: Coordenadas por prefixo de CEP (várias linhas por prefixo).
+      - name: product_category_name_translation
+        description: Tradução das categorias de produto para o inglês.
